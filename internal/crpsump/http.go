@@ -1,7 +1,9 @@
 package crpsump
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -54,6 +56,7 @@ func StartStatusRefresher(bus *Bus) {
 	}()
 }
 
+// cachedStatus 优先回状态快照; 快照缺失/过期时回退实时读取
 func cachedStatus(bus *Bus) map[string]any {
 	statusMu.Lock()
 	snap, age := statusSnap, time.Since(statusTs)
@@ -66,8 +69,9 @@ func cachedStatus(bus *Bus) map[string]any {
 
 // ---------------- 参数读取 ----------------
 
+// emptyStatus 生成全空的 /api/status JSON (err 为错误码)
 func emptyStatus(err string) map[string]any {
-	return map[string]any{
+	return attachAlert(map[string]any{
 		"ok": false, "error": err,
 		"vin": nil, "vout": nil, "iout": nil, "pin": nil, "pout": nil,
 		"iin": nil, "iin_calc": nil, "pf": nil,
@@ -76,9 +80,20 @@ func emptyStatus(err string) map[string]any {
 		"ts":          time.Now().Unix(),
 		"app_version": AppVersion,
 		"mfr_id":      "", "mfr_model": "", "mfr_rev": "",
-	}
+	})
 }
 
+// attachAlert 把 SMBALERT# 监测状态并入状态快照 (未启用时 enabled=false)
+func attachAlert(m map[string]any) map[string]any {
+	if alertMon == nil {
+		m["alert"] = map[string]any{"enabled": false, "active": false, "count": 0}
+	} else {
+		m["alert"] = alertMon.Brief()
+	}
+	return m
+}
+
+// readAll 实时读一轮电源全部参数并组装 /api/status JSON
 func readAll(b *Bus) map[string]any {
 	if b == nil {
 		return emptyStatus("no-gpio")
@@ -100,12 +115,19 @@ func readAll(b *Bus) map[string]any {
 	vin := linear11Ptr(b.readWord(Cmd["READ_VIN"]))
 	iin := linear11Ptr(b.readWord(Cmd["READ_IIN"]))
 	vout := readVoutReal(b) // 用 VOUT_MODE 指数解码
+	// 详细状态寄存器: 展示电源状态与告警/故障位 (读失败的寄存器留空)
+	statusRegs := decodeStatusRegs(readStatusRegs(b), sw, vout)
 	iout := linear11Ptr(b.readWord(Cmd["READ_IOUT"]))
 	pin := linear11Ptr(b.readWord(Cmd["READ_PIN"]))
 	pout := linear11Ptr(b.readWord(Cmd["READ_POUT"]))
 	t1 := linear11Ptr(b.readWord(Cmd["READ_T1"]))
 	t2 := linear11Ptr(b.readWord(Cmd["READ_T2"]))
 	fan := linear11Ptr(b.readWord(Cmd["READ_FAN1"]))
+	// 风扇当前占空比 (FAN_COMMAND_1 读回): 自动模式下由固件写入目标值, 供界面展示只读滑杆
+	var fanDuty any
+	if d := b.fanDutyPct(); d != nil {
+		fanDuty = *d
+	}
 
 	var eff any
 	if pin != nil && pout != nil && *pin > 0 {
@@ -134,28 +156,38 @@ func readAll(b *Bus) map[string]any {
 	if voutFinal == nil {
 		voutFinal = calcVout
 	}
-	return map[string]any{
-		"ok": okFlag, "status_raw": statusRaw,
+	return attachAlert(map[string]any{
+		"ok": okFlag, "status_raw": statusRaw, "status_regs": statusRegs,
 		"vin": fval(vin), "vout": voutFinal, "vout_calc": calcVout,
 		"iout": fval(iout), "iin": fval(iin), "iin_calc": iinCalc,
 		"pin": fval(pin), "pout": fval(pout),
 		"efficiency": eff, "pf": pf,
-		"temp1": fval(t1), "temp2": fval(t2), "fan": fval(fan),
+		"temp1": fval(t1), "temp2": fval(t2), "fan": fval(fan), "fan_duty": fanDuty,
 		"mfr_id": mfrID, "mfr_model": mfrModel,
 		"fan_mode":    b.fanModeNow(),
 		"bus":         "gpio",
 		"addr":        fmt.Sprintf("0x%02X", b.addr),
 		"ts":          time.Now().Unix(),
 		"app_version": AppVersion,
-	}
+	})
 }
 
 // ---------------- HTTP 服务 ----------------
+
+// AdminCheck 写操作管理员鉴权钩子, 与宿主应用同一套校验 (宿主挂载前注入其 isAdmin,
+// 校验 X-Trim-Isadmin 头)。未注入时 (独立运行) 默认放行, 保持旧行为。
+var AdminCheck = func(r *http.Request) bool { return true }
+
+// jsonBodyMaxBytes POST JSON body 上限 (对齐宿主配置接口的 LimitReader 做法)
+const jsonBodyMaxBytes = 1 << 20
 
 type AppServer struct {
 	Bus        *Bus
 	WebRoot    string
 	ConfigPath string
+	// DetectFn 可注入的自动探测函数 (单测失败路径用, 绕过真实 bitbang 扫描);
+	// nil 时使用 Bus.autoDetect。第三个返回值是探测收尾清理错误 (针脚释放失败)。
+	DetectFn func(ctx context.Context) (string, string, error)
 }
 
 var mimeTypes = map[string]string{
@@ -166,6 +198,7 @@ var mimeTypes = map[string]string{
 	".svg":  "image/svg+xml",
 }
 
+// stripGateway 剥掉网关前缀 (独立 serve 经网关反代时路径还原)
 func (s *AppServer) stripGateway(path string) string {
 	if strings.HasPrefix(path, GatewayPrefix) {
 		path = path[len(GatewayPrefix):]
@@ -179,6 +212,7 @@ func (s *AppServer) stripGateway(path string) string {
 	return path
 }
 
+// send 统一写响应: 字符串/字节直出, 其他按 JSON 编码
 func (s *AppServer) send(w http.ResponseWriter, code int, body any, ctype string) {
 	var data []byte
 	switch v := body.(type) {
@@ -198,6 +232,7 @@ func (s *AppServer) send(w http.ResponseWriter, code int, body any, ctype string
 	w.Write(data)
 }
 
+// serveStatic 提供 WebRoot 内静态文件 (防目录穿越)
 func (s *AppServer) serveStatic(w http.ResponseWriter, path string) {
 	if path == "/" || path == "" {
 		path = "/index.html"
@@ -224,6 +259,22 @@ func (s *AppServer) serveStatic(w http.ResponseWriter, path string) {
 	s.send(w, 200, data, ctype)
 }
 
+// saveConfig 把当前针脚配置 (PSCL/PSDA/告警) 写入 crps.json。
+// alert_pin 为空 (未启用) 时省略该字段, 与"缺省即未启用"的读取约定一致。
+func (s *AppServer) saveConfig() error {
+	scl, sda := s.Bus.pinNames()
+	cfg := map[string]string{"scl_pin": scl, "sda_pin": sda}
+	if a := s.Bus.alertPinName(); a != "" {
+		cfg["alert_pin"] = a
+	}
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(s.ConfigPath, data, 0644)
+}
+
+// doGet 分发 GET 请求到各 API 端点 (非 /api/ 路径回落静态文件)
 func (s *AppServer) doGet(w http.ResponseWriter, r *http.Request, p string) {
 	ctx := r.Context()
 	switch p {
@@ -241,22 +292,42 @@ func (s *AppServer) doGet(w http.ResponseWriter, r *http.Request, p string) {
 		} else {
 			s.send(w, 200, map[string]any{"ok": false, "error": "no-energy"}, "application/json")
 		}
-	case "/api/log":
-		// 下载运行日志
-		if _, err := os.Stat(LogPath); err == nil {
-			body, err := os.ReadFile(LogPath)
-			if err != nil {
-				s.send(w, 500, map[string]any{"error": err.Error()}, "application/json")
-				return
-			}
-			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			w.Header().Set("Content-Disposition", `attachment; filename="psu-monitor.log"`)
-			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
-			w.WriteHeader(200)
-			w.Write(body)
-		} else {
-			s.send(w, 200, "日志文件不存在(尚无输出)", "text/plain; charset=utf-8")
+	case "/api/alerts":
+		// SMBALERT# 告警历史 (只读; 清零走 POST /api/alerts)
+		if alertMon == nil {
+			s.send(w, 200, map[string]any{"ok": false, "error": "no-alert"}, "application/json")
+			return
 		}
+		s.send(w, 200, alertMon.Snapshot(), "application/json")
+	case "/api/log":
+		// 下载运行日志 (可能含硬件信息, 与写操作同级要求管理员)。
+		// O_NOFOLLOW 拒绝符号链接 (/tmp 多用户可写, 防 root 被劫持读任意文件);
+		// 完整错误只记服务端日志, 不向客户端回显原始错误文本 (防泄露服务器路径)。
+		if !AdminCheck(r) {
+			s.send(w, http.StatusForbidden, map[string]any{"error": "仅管理员可以下载日志"}, "application/json")
+			return
+		}
+		f, err := os.OpenFile(LogPath, os.O_RDONLY|openNoFollow, 0)
+		if err != nil {
+			s.send(w, 200, "日志文件不存在(尚无输出)", "text/plain; charset=utf-8")
+			return
+		}
+		defer f.Close()
+		if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() {
+			s.send(w, 200, "日志文件不存在(尚无输出)", "text/plain; charset=utf-8")
+			return
+		}
+		body, err := io.ReadAll(f)
+		if err != nil {
+			Logf("读取运行日志失败: %v", err)
+			s.send(w, 500, map[string]any{"error": "read-failed"}, "application/json")
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="psu-monitor.log"`)
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		w.WriteHeader(200)
+		w.Write(body)
 	case "/api/config":
 		if s.Bus != nil {
 			scl, sda := s.Bus.pinNames()
@@ -265,6 +336,7 @@ func (s *AppServer) doGet(w http.ResponseWriter, r *http.Request, p string) {
 				"ok":          true,
 				"scl_pin":     scl,
 				"sda_pin":     sda,
+				"alert_pin":   s.Bus.alertPinName(),
 				"pins":        UIPins,
 				"connected":   s.Bus.isOK(),        // 仅 GPIO 方向是否 OK
 				"readable":    s.Bus.readable(ctx), // 真实能否读到电源数据 (TTL 缓存)
@@ -283,15 +355,48 @@ func (s *AppServer) doGet(w http.ResponseWriter, r *http.Request, p string) {
 	}
 }
 
-func readJSONBody(r *http.Request) map[string]any {
-	data, _ := io.ReadAll(r.Body)
+// readJSONBody 读并解析 POST JSON body: 超过 jsonBodyMaxBytes 返回 *http.MaxBytesError,
+// 非法 JSON 返回解析错误。调用方必须拒绝出错请求, 不得以默认值继续执行写操作
+// (静默截断可能把超限/残缺 body 解析成"合法"默认值而误写硬件)。
+func readJSONBody(w http.ResponseWriter, r *http.Request) (map[string]any, error) {
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, jsonBodyMaxBytes))
+	if err != nil {
+		return nil, err
+	}
 	m := map[string]any{}
-	_ = json.Unmarshal(data, &m)
-	return m
+	if err := json.Unmarshal(data, &m); err != nil {
+		return nil, err
+	}
+	if m == nil { // JSON "null": Unmarshal 不报错但置 nil, 按非法 body 拒绝 (否则调用方空响应 200)
+		return nil, errors.New("body 必须是 JSON 对象")
+	}
+	return m, nil
 }
 
+// jsonBodyOrReject 读取并校验 POST JSON body; 非法 JSON 回 400 / 超限回 413 并返回 nil
+// (调用方须立即 return 停止处理)
+func (s *AppServer) jsonBodyOrReject(w http.ResponseWriter, r *http.Request) map[string]any {
+	m, err := readJSONBody(w, r)
+	if err == nil {
+		return m
+	}
+	var mbe *http.MaxBytesError
+	if errors.As(err, &mbe) {
+		s.send(w, http.StatusRequestEntityTooLarge, map[string]any{"ok": false, "error": "请求体超过 1MB 上限"}, "application/json")
+	} else {
+		s.send(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "非法 JSON 请求体"}, "application/json")
+	}
+	return nil
+}
+
+// doPost 分发 POST 请求 (所有写接口先过管理员鉴权)
 func (s *AppServer) doPost(w http.ResponseWriter, r *http.Request, p string) {
 	ctx := r.Context()
+	// 所有写接口 (fan/config/detect/energy reset) 要求管理员, 与宿主同一套鉴权
+	if !AdminCheck(r) {
+		s.send(w, http.StatusForbidden, map[string]any{"error": "仅管理员可以执行此操作"}, "application/json")
+		return
+	}
 	switch p {
 	case "/api/fan":
 		if s.Bus == nil || !s.Bus.isConfigured() {
@@ -302,7 +407,10 @@ func (s *AppServer) doPost(w http.ResponseWriter, r *http.Request, p string) {
 			s.send(w, 200, map[string]any{"ok": false, "error": "no-gpio"}, "application/json")
 			return
 		}
-		body := readJSONBody(r)
+		body := s.jsonBodyOrReject(w, r)
+		if body == nil {
+			return // 非法/超限 body 已回 400/413
+		}
 		mode := "manual"
 		if m, ok := body["mode"].(string); ok {
 			mode = m
@@ -315,6 +423,9 @@ func (s *AppServer) doPost(w http.ResponseWriter, r *http.Request, p string) {
 		}
 		if pct < 10 { // 手动指定占比范围 10-100%
 			pct = 10
+		}
+		if pct > 100 {
+			pct = 100
 		}
 		ok := s.Bus.setFan(ctx, mode, pct)
 		// 异步延后刷新快照: 不在响应路径同步读 (会与后台循环/连续切换抢总线锁拖慢响应),
@@ -333,7 +444,10 @@ func (s *AppServer) doPost(w http.ResponseWriter, r *http.Request, p string) {
 			s.send(w, 200, map[string]any{"ok": false, "error": "no-gpio"}, "application/json")
 			return
 		}
-		body := readJSONBody(r)
+		body := s.jsonBodyOrReject(w, r)
+		if body == nil {
+			return // 非法/超限 body 已回 400/413
+		}
 		var sclPtr, sdaPtr *string
 		if v, ok := body["scl_pin"].(string); ok {
 			sclPtr = &v
@@ -341,58 +455,127 @@ func (s *AppServer) doPost(w http.ResponseWriter, r *http.Request, p string) {
 		if v, ok := body["sda_pin"].(string); ok {
 			sdaPtr = &v
 		}
+		var alertPtr *string // 允许显式传空串停用; 字段缺省时保持原设置
+		if v, ok := body["alert_pin"].(string); ok {
+			alertPtr = &v
+		}
 		ok, msg := s.Bus.reconfigure(sclPtr, sdaPtr)
+		if ok && alertPtr != nil {
+			// 告警针脚与 SCL/SDA 冲突或方向写失败必须如实报失败, 不得静默忽略
+			var aok bool
+			var amsg string
+			if alertMon != nil {
+				aok, amsg = alertMon.SetPin(*alertPtr)
+			} else {
+				aok, amsg = s.Bus.SetAlertPin(*alertPtr)
+			}
+			if !aok {
+				s.send(w, 200, map[string]any{
+					"ok": false, "msg": "PSCL/PSDA 已应用, 但告警针脚设置失败: " + amsg,
+					"scl_pin": sclPtr, "sda_pin": sdaPtr, "alert_pin": s.Bus.alertPinName(),
+				}, "application/json")
+				return
+			}
+		}
 		if ok && s.ConfigPath != "" {
-			scl, sda := s.Bus.pinNames()
-			cfg := map[string]string{"scl_pin": scl, "sda_pin": sda}
-			if data, err := json.MarshalIndent(cfg, "", "  "); err == nil {
-				if err := os.WriteFile(s.ConfigPath, data, 0644); err != nil {
-					msg = "已应用, 但配置保存失败: " + err.Error()
-				}
+			if err := s.saveConfig(); err != nil {
+				Logf("GPIO 配置写盘失败 (%s): %v", s.ConfigPath, err) // 完整错误只记服务端, 不回显路径
+				msg = "已应用, 但配置保存失败"
 			}
 		}
 		scl, sda := s.Bus.pinNames()
 		s.send(w, 200, map[string]any{
 			"ok": ok, "msg": msg,
-			"scl_pin": scl, "sda_pin": sda,
+			"scl_pin": scl, "sda_pin": sda, "alert_pin": s.Bus.alertPinName(),
 		}, "application/json")
 	case "/api/detect":
 		if s.Bus == nil {
 			s.send(w, 200, map[string]any{"ok": false, "error": "no-gpio"}, "application/json")
 			return
 		}
-		scl, sda := s.Bus.autoDetect(ctx)
-		if scl != "" {
-			ok, _ := s.Bus.reconfigure(&scl, &sda)
-			if ok && s.ConfigPath != "" {
-				cs, cd := s.Bus.pinNames()
-				cfg := map[string]string{"scl_pin": cs, "sda_pin": cd}
-				if data, err := json.MarshalIndent(cfg, "", "  "); err == nil {
-					if err := os.WriteFile(s.ConfigPath, data, 0644); err != nil {
-						Logf("已探测到, 但配置保存失败: %v", err)
-					}
-				}
+		detect := s.Bus.autoDetect
+		if s.DetectFn != nil {
+			detect = s.DetectFn // 单测注入, 绕过真实 bitbang 扫描
+		}
+		scl, sda, cleanupErr := detect(ctx)
+		if scl == "" {
+			if cleanupErr != nil {
+				// 未找到接线且收尾清理失败: 针脚可能仍为输出, 必须与
+				// "未找到且已清理完成" 区分开。错误细节只记服务端日志,
+				// 不下发给调用方 (内部针脚/寄存器信息无须暴露)。
+				Logf("探测未命中且清理失败: %v", cleanupErr)
+				s.send(w, 200, map[string]any{
+					"ok": false, "found": false, "cleanup_failed": true,
+					"msg": "探测未命中, 且清理 GPIO 失败, 请重试",
+				}, "application/json")
+				return
 			}
-			s.send(w, 200, map[string]any{
-				"ok": true, "found": true,
-				"scl_pin": scl, "sda_pin": sda,
-				"msg": "自动探测到接线 PSCL=" + scl + " PSDA=" + sda,
-			}, "application/json")
-		} else {
 			s.send(w, 200, map[string]any{
 				"ok": false, "found": false,
 				"msg": "未探测到电源接线, 请检查线缆后重试",
 			}, "application/json")
+			return
+		}
+		// 找到接线 ≠ 已应用: reconfigure (方向写+总线复位) 失败必须如实上报,
+		// 不得无条件回 ok:true 让界面误以为已就绪
+		ok, msg := s.Bus.reconfigure(&scl, &sda)
+		if !ok {
+			Logf("探测到接线 PSCL=%s PSDA=%s 但应用失败: %s", scl, sda, msg)
+			s.send(w, 200, map[string]any{
+				"ok": false, "found": true, "applied": false, "saved": false,
+				"scl_pin": scl, "sda_pin": sda,
+				"error": "apply-failed",
+				"msg":   "已找到接线 PSCL=" + scl + " PSDA=" + sda + "，但应用失败: " + msg,
+			}, "application/json")
+			return
+		}
+		// 已应用 ≠ 已保存: 写盘失败要明确返回给界面 (重启后配置会丢), 不能只记日志
+		saved := true
+		resultMsg := "自动探测到接线 PSCL=" + scl + " PSDA=" + sda + "，已应用并保存"
+		if s.ConfigPath != "" {
+			if err := s.saveConfig(); err != nil {
+				Logf("已探测到, 但配置保存失败 (%s): %v", s.ConfigPath, err) // 完整错误只记服务端
+				saved = false
+				resultMsg = "已应用 PSCL=" + scl + " PSDA=" + sda + "，但配置保存失败，重启后会丢失"
+			}
+		}
+		s.send(w, 200, map[string]any{
+			"ok": true, "found": true, "applied": true, "saved": saved,
+			"scl_pin": scl, "sda_pin": sda, "msg": resultMsg,
+		}, "application/json")
+	case "/api/alerts":
+		if alertMon == nil {
+			s.send(w, 200, map[string]any{"ok": false, "error": "no-alert"}, "application/json")
+			return
+		}
+		body := s.jsonBodyOrReject(w, r)
+		if body == nil {
+			return // 非法/超限 body 已回 400/413
+		}
+		if action, _ := body["action"].(string); action == "reset" {
+			if err := alertMon.Reset(); err != nil { // 内存已清但落盘失败: 如实报错, 避免重启后旧记录复活
+				s.send(w, 500, map[string]any{"ok": false, "error": "alerts-save-failed"}, "application/json")
+				return
+			}
+			s.send(w, 200, map[string]any{"ok": true, "msg": "告警记录已清零"}, "application/json")
+		} else {
+			s.send(w, 200, map[string]any{"ok": false, "error": "unknown-action"}, "application/json")
 		}
 	case "/api/energy":
 		if energyStats == nil {
 			s.send(w, 200, map[string]any{"ok": false, "error": "no-energy"}, "application/json")
 			return
 		}
-		body := readJSONBody(r)
+		body := s.jsonBodyOrReject(w, r)
+		if body == nil {
+			return // 非法/超限 body 已回 400/413
+		}
 		action, _ := body["action"].(string)
 		if action == "reset" {
-			energyStats.Reset()
+			if err := energyStats.Reset(); err != nil { // 内存已清但落盘失败: 如实报错, 避免重启后旧统计复活
+				s.send(w, 500, map[string]any{"ok": false, "error": "energy-save-failed"}, "application/json")
+				return
+			}
 			s.send(w, 200, map[string]any{"ok": true, "msg": "耗电统计已清零"}, "application/json")
 		} else {
 			s.send(w, 200, map[string]any{"ok": false, "error": "unknown-action"}, "application/json")
@@ -402,6 +585,7 @@ func (s *AppServer) doPost(w http.ResponseWriter, r *http.Request, p string) {
 	}
 }
 
+// ServeHTTP 实现 http.Handler: 剥网关前缀后按方法分发
 func (s *AppServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p := s.stripGateway(r.URL.Path)
 	switch r.Method {

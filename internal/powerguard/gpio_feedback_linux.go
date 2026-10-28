@@ -18,9 +18,13 @@ const (
 	gpioSpeakerEventPath = "/dev/input/by-path/platform-pcspkr-event-spkr"
 	gpioLEDPort          = int64(0xA00)
 	gpioLEDBit           = uint(0)
-	gpioFeedbackToneHz   = 1200
-	gpioToneDuration     = 100 * time.Millisecond
-	gpioFlashDuration    = 200 * time.Millisecond
+	// 反馈参数与 RR 官方插件 tad6s4n10g 对齐：
+	//   btnBeep 3 -> beep -r 3（440 Hz，每声 200 ms，间隔 100 ms）
+	//   btnLed  3 -> 亮 0.5 s / 灭 0.5 s，重复 3 次
+	gpioFeedbackToneHz = 440
+	gpioToneDuration   = 200 * time.Millisecond
+	gpioToneGap        = 100 * time.Millisecond
+	gpioFlashDuration  = 500 * time.Millisecond
 )
 
 type gpioPortReadWriter interface {
@@ -39,6 +43,20 @@ func (output linuxGPIOToneOutput) PlayTones(count int) error {
 	}
 	defer func() { _ = file.Close() }()
 	return playGPIOTones(file, count, time.Sleep)
+}
+
+// PlayChime 播放一段自定义提示音（存储设备插入提示用）；每声之间固定静默
+// gpioToneGap，与按键反馈的手感保持一致。
+func (output linuxGPIOToneOutput) PlayChime(tones []GPIOToneSpec) error {
+	if len(tones) == 0 {
+		return nil
+	}
+	file, err := os.OpenFile(output.path, os.O_WRONLY, 0)
+	if err != nil {
+		return gpioFeedbackUnavailable("open PC speaker", output.path, err)
+	}
+	defer func() { _ = file.Close() }()
+	return playGPIOChime(file, tones, time.Sleep)
 }
 
 type linuxGPIOLEDOutput struct {
@@ -61,8 +79,14 @@ func (m *Manager) PlayGPIOFeedback(event GPIOEvent) error {
 	if !event.IsFeedback() {
 		return nil
 	}
+	if !m.gpioFeedbackEnabled() {
+		return nil
+	}
 	gpioFeedbackMu.Lock()
 	defer gpioFeedbackMu.Unlock()
+	// portIOMu 不在这里整段持有: 蜂鸣走 /dev/input、闪烁间隔是 200ms sleep,
+	// 全程持锁会让按键轮询与 CRPS bitbang 停顿 ~1s; 锁收敛到 flashGPIOLED 内
+	// 每次对 0xA00 的单字节读/写上 (LED 独占 0xA00, 与 CRPS 0xA01/0xA05 不同字节)。
 	return runGPIOFeedback(
 		*event.Feedback,
 		linuxGPIOToneOutput{path: m.rooted(gpioSpeakerEventPath)},
@@ -72,6 +96,17 @@ func (m *Manager) PlayGPIOFeedback(event GPIOEvent) error {
 
 func gpioFeedbackUnavailable(operation, path string, err error) error {
 	return fmt.Errorf("%w: %s %s: %v", ErrGPIOFeedbackUnavailable, operation, path, err)
+}
+
+// PlayStorageChime 播放一次存储设备插入提示音。与按键确认反馈共用同一把锁，
+// 免得两段声音叠在一起；提示音是尽力而为的，调用方只记日志。
+func (m *Manager) PlayStorageChime(tones []GPIOToneSpec) error {
+	if len(tones) == 0 {
+		return nil
+	}
+	gpioFeedbackMu.Lock()
+	defer gpioFeedbackMu.Unlock()
+	return linuxGPIOToneOutput{path: m.rooted(gpioSpeakerEventPath)}.PlayChime(tones)
 }
 
 func playGPIOTones(writer io.Writer, count int, sleep func(time.Duration)) (err error) {
@@ -95,7 +130,45 @@ func playGPIOTones(writer io.Writer, count int, sleep func(time.Duration)) (err 
 		}
 		toneActive = false
 		if i+1 < count {
-			sleep(gpioToneDuration)
+			sleep(gpioToneGap)
+		}
+	}
+	return nil
+}
+
+// playGPIOChime 按给定的编排逐声播放：每一场都是「开声 → 静默 → 关声」，
+// 声与声之间留 gpioToneGap。频率或时长非法的条目回落到与按键反馈一致的
+// 440 Hz / 200 ms，保证提示音不会因为一个坏参数整段哑掉。
+func playGPIOChime(writer io.Writer, tones []GPIOToneSpec, sleep func(time.Duration)) (err error) {
+	if len(tones) == 0 {
+		return nil
+	}
+	toneActive := false
+	defer func() {
+		if toneActive {
+			err = errors.Join(err, writePCSpeakerTone(writer, 0))
+		}
+	}()
+	for index, tone := range tones {
+		frequency := tone.FrequencyHz
+		if frequency <= 0 {
+			frequency = gpioFeedbackToneHz
+		}
+		duration := time.Duration(tone.DurationMS) * time.Millisecond
+		if tone.DurationMS <= 0 {
+			duration = gpioToneDuration
+		}
+		if err = writePCSpeakerTone(writer, int32(frequency)); err != nil {
+			return err
+		}
+		toneActive = true
+		sleep(duration)
+		if err = writePCSpeakerTone(writer, 0); err != nil {
+			return err
+		}
+		toneActive = false
+		if index+1 < len(tones) {
+			sleep(gpioToneGap)
 		}
 	}
 	return nil
@@ -123,20 +196,32 @@ func flashGPIOLED(port gpioPortReadWriter, count int, sleep func(time.Duration))
 	if count <= 0 {
 		return nil
 	}
+	// portIOMu 只包裹每次单字节端口访问, sleep 期间释放, 不阻塞按键轮询/CRPS。
 	var original [1]byte
-	if _, err = port.ReadAt(original[:], gpioLEDPort); err != nil {
+	portIOMu.Lock()
+	_, err = port.ReadAt(original[:], gpioLEDPort)
+	portIOMu.Unlock()
+	if err != nil {
 		return err
 	}
 	defer func() {
+		portIOMu.Lock()
 		restoreErr := writeGPIOPortByte(port, gpioLEDPort, original[0])
+		portIOMu.Unlock()
 		err = errors.Join(err, restoreErr)
 	}()
 	for i := 0; i < count; i++ {
-		if err = writeGPIOPortByte(port, gpioLEDPort, original[0]|(1<<gpioLEDBit)); err != nil {
+		portIOMu.Lock()
+		err = writeGPIOPortByte(port, gpioLEDPort, original[0]|(1<<gpioLEDBit))
+		portIOMu.Unlock()
+		if err != nil {
 			return err
 		}
 		sleep(gpioFlashDuration)
-		if err = writeGPIOPortByte(port, gpioLEDPort, original[0]&^(1<<gpioLEDBit)); err != nil {
+		portIOMu.Lock()
+		err = writeGPIOPortByte(port, gpioLEDPort, original[0]&^(1<<gpioLEDBit))
+		portIOMu.Unlock()
+		if err != nil {
 			return err
 		}
 		if i+1 < count {

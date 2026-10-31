@@ -1,3 +1,19 @@
+/.cache/
+/dist/
+/*.fpk
+/*.spk
+/*.spk.sha256
+/app/bin/tad-module
+/ICON.PNG
+/ICON_256.PNG
+/app/ui/images/icon_64.png
+/app/ui/images/icon_256.png
+/tools/fnpack.exe
+/图片_2026-08-09_132239_579.png
+/.tools/
+
+/dist-artifact*/
+
 # 版本留档二进制 (16MB+, 本地与 NAS 已另行备份)
 release/
 

@@ -145,8 +145,13 @@ func (m *Manager) StartStress(options StressOptions) error {
 		sampleWorker = m.stressSampleLoop
 	}
 	if normalized.CPU {
-		// 物理核显之外，N305 有 8 个线程：默认全部打满，负载才接近 AIDA64 的 CPU 压测。
-		for index := 0; index < runtime.NumCPU(); index++ {
+		// NumCPU-1: 留 1 个 M 线程给 CRPS 刷新 (LockOSThread 独占) 与 HTTP handler 等
+		// 留 worker 以 runtime.Gosched() 主动让出, 不饿死其他 goroutine。
+		workerCount := runtime.NumCPU() - 1
+		if workerCount < 1 {
+			workerCount = 1
+		}
+		for index := 0; index < workerCount; index++ {
 			workers.Add(1)
 			go cpuWorker(stop, &workers)
 		}
@@ -286,6 +291,10 @@ func cpuStressWorker(stop <-chan struct{}, workers *sync.WaitGroup) {
 		if math.IsInf(value, 0) || math.IsNaN(value) {
 			value = 0
 		}
+		// 真正 yield 到内核 (不是 runtime.Gosched 只让 Go 调度层)
+		// time.Sleep 做 syscall 让内核把 OS 线程标记为 sleeping,
+		// HTTP handler / GC / CRPS 刷新的 OS 线程才拿得到调度时间片。
+		time.Sleep(1 * time.Millisecond)
 	}
 }
 

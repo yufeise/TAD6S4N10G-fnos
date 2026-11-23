@@ -139,8 +139,9 @@
     var wasOk = document.body.classList.contains("cfg-ok");
     var nowOk = !data.error && data.ok != null;
     document.body.classList.toggle("cfg-ok", nowOk);
-    // 记住配置状态: 下次打开首帧按上次的可见性渲染骨架, 避免 iframe 内页高度从矮跳到高
-    try { localStorage.setItem("crps-cfg", nowOk ? "1" : "0"); } catch (e) { /* 不可用则跳过 */ }
+    // 记住配置状态: 只升不降 —— 一旦确认过已配置, 下次打开首帧骨架就按已配置(高)渲染,
+    // 避免瞬时 I2C 读失败 (ok:null) 把状态降级成矮骨架, 导致 iframe load 先测到矮高度出现半屏。
+    if (nowOk) { try { localStorage.setItem("crps-cfg", "1"); } catch (e) { /* 不可用则跳过 */ } }
     if (nowOk && !wasOk) pollEnergy(); // 刚显示: canvas 离开 display:none, 立即补拉耗电渲染, 不等 10s 轮询
     $("status-banner").classList.remove("net-err");
     METRIC_DEFS.forEach(function (m) {

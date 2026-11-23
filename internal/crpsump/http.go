@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,8 +25,8 @@ import (
 // 刷新与请求共用总线锁, 串行化无竞争; 缓存也降低了多客户端轮询的总线压力。
 
 const (
-	StatusRefreshInterval = 3 * time.Second  // 快照后台刷新周期
-	StatusSnapshotMaxAge  = 10 * time.Second // 快照最大可信时长, 超出回退实时读
+	StatusRefreshInterval = 3 * time.Second   // 快照后台刷新周期
+	StatusSnapshotStaleAge = 15 * time.Second // 快照超过此时长未刷新 → stale=true (前端可提示"数据可能过期")
 )
 
 var (
@@ -34,21 +35,112 @@ var (
 	statusTs   time.Time
 	// fanSnapRefresh: 风扇设置后的延后快照刷新进行中标记 (防连点堆积 goroutine)
 	fanSnapRefresh atomic.Bool
+	// statusFailCount: 连续刷新失败计数, 达 busResetAfterFails 后自动复位 PMBus 从机
+	// —— 防止压力测试/GC 长暂停等导致 bitbang 时序崩后从机状态机卡死、永久读不到数据
+	statusFailCount  atomic.Int32
+	busResetAfterFails = 3 // 3 次失败 ≈ 9 秒
 )
 
-// refreshStatusSnapshot 立即读一轮并更新快照 (风扇切换后调用, 消除缓存滞后跳动)
+// refreshStatusSnapshot 立即读一轮并更新快照 (风扇切换后调用, 消除缓存滞后跳动)。
+// 连续失败达 busResetAfterFails 次时自动调 busReset 复位 PMBus 从机状态机,
+// 防止 bitbang 时序崩后从机卡在中间状态、永久读不到数据。
+// 注意: busReset 本身也依赖 time.Sleep 做时序, 高 CPU 负载下也会失败 ——
+// 失败时不清零计数, 下一轮刷新还会累计到阈值再 try, 直到真的复位成功为止。
 func refreshStatusSnapshot(bus *Bus) {
-	if snap := readAll(bus); snap != nil && snap["error"] == nil {
+	snap := readAll(bus)
+	// 核心遥测 (VIN/VOUT/IOUT) 一个都读不到 → 视为整轮失败, 保留旧快照并由 stale 提示;
+	// 只有个别字段读失败时, 用上一份快照补齐 (见 mergeSnapshot), 避免偶发丢帧让前端看到 null。
+	if snap != nil && snap["error"] == nil && coreReadable(snap) {
+		statusMu.Lock()
+		prev := statusSnap
+		statusMu.Unlock()
+		snap = mergeSnapshot(prev, snap)
+		snap["ok"] = snapshotOK(snap)
+		statusFailCount.Store(0)
 		statusMu.Lock()
 		statusSnap = snap
 		statusTs = time.Now()
 		statusMu.Unlock()
+		return
+	}
+	// 失败: 计数 +1, 达到阈值则尝试复位
+	fails := statusFailCount.Add(1)
+	if int(fails) >= busResetAfterFails {
+		if busErr := bus.busReset(); busErr != nil {
+			Logf("status: 连续 %d 次刷新失败, 自动 busReset 也失败 (高负载时序崩), 计数不清零继续重试: %v", fails, busErr)
+			// 失败不清零 —— 让下一轮刷新 (3s 后) 还能达到阈值继续 try
+		} else {
+			Logf("status: 连续 %d 次刷新失败, 自动 busReset 复位 PMBus 从机", fails)
+			statusFailCount.Store(0) // 只有复位成功才清零
+		}
 	}
 }
 
-// StartStatusRefresher 启动状态快照后台刷新循环 (两个入口各调一次)
+// coreReadable 判断这一轮是否至少读到了核心遥测 (任一非空)。
+// 全为空说明总线整轮失效, 不能当作"部分丢帧"去合并旧值, 否则数据会永久冻结。
+func coreReadable(snap map[string]any) bool {
+	for _, k := range []string{"vin", "vout", "iout"} {
+		if snap[k] != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// mergeSnapshot 用上一份快照补齐本轮读失败 (值为 nil) 的字段。
+// 偶发丢帧只会让个别寄存器读不到, 直接输出 null 会让前端显示"获取不到数据";
+// 补上上一轮的值 (最多旧 3 秒) 体验更稳。status_regs 内部同样补齐。
+// warn/fault 列表不保留上一份 —— 它们是锁存位, 本轮读到什么就是什么。
+func mergeSnapshot(prev, cur map[string]any) map[string]any {
+	if prev == nil {
+		return cur
+	}
+	for k, v := range cur {
+		if v == nil {
+			if pv, ok := prev[k]; ok && pv != nil {
+				cur[k] = pv
+			}
+		}
+	}
+	if cr, ok := cur["status_regs"].(map[string]any); ok {
+		if pr, ok2 := prev["status_regs"].(map[string]any); ok2 {
+			for k, v := range cr {
+				if v == nil {
+					if pv, ok3 := pr[k]; ok3 && pv != nil {
+						cr[k] = pv
+					}
+				}
+			}
+		}
+	}
+	return cur
+}
+
+// snapshotOK 由合并后的快照判定 ok: 输出电压可读且正常, 且详细状态寄存器无锁存故障。
+// 不再要求 STATUS_WORD 全零 —— 非关键状态位或一次丢帧不应让整页显示无数据。
+func snapshotOK(s map[string]any) bool {
+	if s == nil {
+		return false
+	}
+	if v, ok := s["vout"].(float64); !ok || v <= 1 {
+		return false
+	}
+	if regs, ok := s["status_regs"].(map[string]any); ok {
+		if f, ok := regs["fault"].([]string); ok && len(f) > 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// StartStatusRefresher 启动状态快照后台刷新循环。
+// goroutine 用 runtime.LockOSThread 绑定到一个 OS 线程 (M), 独占 CPU 时间片 ——
+// 压力测试在同一个进程里起忙循环 goroutine 打满其它 M 线程时, 这个刷新协程仍能稳定拿到
+// 调度时间, bitbang 的 100μs time.Sleep 时序不会被调度抖动拖垮。
+// 前提: 调用方需保证至少留 1 个 M 给本协程 (stress worker 数应 ≤ NumCPU-1)。
 func StartStatusRefresher(bus *Bus) {
 	go func() {
+		runtime.LockOSThread()
 		for {
 			refreshStatusSnapshot(bus)
 			time.Sleep(StatusRefreshInterval)
@@ -56,23 +148,47 @@ func StartStatusRefresher(bus *Bus) {
 	}()
 }
 
-// cachedStatus 优先回状态快照; 快照缺失/过期时回退实时读取
+// cachedStatus 永远返回状态快照, 不回退实时读。
+//
+// 为什么不回退 readAll:
+//   refresh goroutine 持 bus.mu 做 bitbang 时 (正常约 50-150ms, busReset 期间 50ms+50ms),
+//   任何 HTTP handler 的 readAll 都会被阻塞在 bus.mu 上, 高负载下可能被拖到数百毫秒甚至
+//   超过客户端 fetch timeout → 前端显示 "断链/获取不到"。
+//   快照由 refresh goroutine 每 3 秒稳定刷新, 永远不会过期 (最多旧 3 秒, 用户无感)。
+//   只有刚启动快照还没刷出来时才安全回退一次 —— 此时 refresh goroutine 也刚开始, 不太
+//   可能与 HTTP handler 竞争 bus.mu。
 func cachedStatus(bus *Bus) map[string]any {
 	statusMu.Lock()
 	snap, age := statusSnap, time.Since(statusTs)
 	statusMu.Unlock()
-	if snap != nil && age <= StatusSnapshotMaxAge {
-		return snap
+	if snap != nil {
+		// 浅拷贝 + stale 标记 —— 原快照是 refresh goroutine 写的 map, 直接改会竞态
+		stale := age > StatusSnapshotStaleAge
+		out := make(map[string]any, len(snap)+2)
+		for k, v := range snap {
+			out[k] = v
+		}
+		out["stale"] = stale
+		if stale {
+			out["stale_age"] = age.Round(time.Second).String()
+		}
+		return out
 	}
-	return readAll(bus) // 回退: 快照未就绪/过期时实时读
+	// 启动期: 快照未就绪 → 安全回退一次 (此时 refresh 也刚开始, 竞争概率极低)
+	snap = readAll(bus)
+	if snap != nil {
+		snap["stale"] = false
+	}
+	return snap
 }
 
 // ---------------- 参数读取 ----------------
 
-// emptyStatus 生成全空的 /api/status JSON (err 为错误码)
+// emptyStatus 生成全空的 /api/status JSON (err 为错误码)。
+// stale=false —— 这是实时读结果 (不是快照), stale 判定只在 cachedStatus 里做。
 func emptyStatus(err string) map[string]any {
 	return attachAlert(map[string]any{
-		"ok": false, "error": err,
+		"ok": false, "error": err, "stale": false,
 		"vin": nil, "vout": nil, "iout": nil, "pin": nil, "pout": nil,
 		"iin": nil, "iin_calc": nil, "pf": nil,
 		"efficiency": nil, "temp1": nil, "temp2": nil, "fan": nil,
@@ -93,6 +209,94 @@ func attachAlert(m map[string]any) map[string]any {
 	return m
 }
 
+// statusWordGarbage 识别总线丢帧读到的垃圾 STATUS_WORD:
+//   - 高字节全 1 (0xFF00~0xFFFF): 从机中途掉线, SDA 被上拉电阻拉高的典型表现
+//   - 摘要位整组置 1 (0x1F00): MFR/PSOK/FANS/OTHER/UNKNOWN 同时告警, 但没有任何
+//     VOUT/IOUT/INPUT 故障 —— 物理上不可能
+//
+// 真实电源即使出故障, 也不会出现上述组合, 因此可安全判为无效读。
+func statusWordGarbage(sw uint16) bool {
+	if sw&0xFF00 == 0xFF00 {
+		return true
+	}
+	if sw&0x1F00 == 0x1F00 {
+		return true
+	}
+	return false
+}
+
+// impossibleValue 判断遥测值是否为物理上不可能由电源产生的总线垃圾。
+// 只拦截物理不可能值; 超出正常范围但物理可能的值 (如 vout=13.5V 过压、temp=90°C、fan=0 停转)
+// 必须保留并交由状态字/详细故障寄存器/ok 暴露 —— 真实故障绝不能用旧值掩盖。
+func impossibleValue(key string, v float64) bool {
+	switch key {
+	case "vout": // 12V 输出: 负值或 >20V 物理不可能; 0V/低压不拦 (可能是真实掉电)
+		return v < 0 || v > 20
+	case "vin": // 交流输入: 负值或 >300V 不可能
+		return v < 0 || v > 300
+	case "iout", "iin": // 550W/12V≈46A, 负值或 >200A 不可能
+		return v < 0 || v > 200
+	case "pin", "pout": // 额定 550W, 负值或 >2000W 不可能
+		return v < 0 || v > 2000
+	case "temp1", "temp2": // 传感器量程外
+		return v < -40 || v > 150
+	case "fan": // 负转速或 >30000RPM 不可能
+		return v < 0 || v > 30000
+	}
+	return false
+}
+
+// valueSanitizer 记录各字段连续读到相同物理不可能值的轮次 (用于持续异常直通)
+var valueSanitizer = struct {
+	sync.Mutex
+	streak map[string]int
+	last   map[string]float64
+}{streak: make(map[string]int), last: make(map[string]float64)}
+
+// garbageValuePassThrough: 同一字段连续 N 轮读到完全相同的物理不可能值 → 不再吞, 直通暴露。
+// 偶发总线垃圾重读即恢复; 持续不变的异常值说明可能是真实硬件/解码异常, 必须让用户看到。
+const garbageValuePassThrough = 3
+
+// sanitizeValue 清洗单个遥测值:
+//  1. 正常值直接通过, 并清零该字段连续异常计数;
+//  2. 物理不可能值先对同寄存器重读一次, 重读正常则用新值 (偶发总线垃圾的典型表现);
+//  3. 重读仍异常则计 garbage_value 并置 nil, mergeSnapshot 会用上一轮正常值补齐;
+//  4. 同一字段连续 garbageValuePassThrough 轮读到完全相同的异常值 → 直通暴露, 不吞。
+func sanitizeValue(key string, v *float64, reread func() *float64) *float64 {
+	if v == nil {
+		return nil
+	}
+	if !impossibleValue(key, *v) {
+		valueSanitizer.Lock()
+		valueSanitizer.streak[key] = 0
+		valueSanitizer.Unlock()
+		return v
+	}
+	if v2 := reread(); v2 != nil {
+		if !impossibleValue(key, *v2) {
+			valueSanitizer.Lock()
+			valueSanitizer.streak[key] = 0
+			valueSanitizer.Unlock()
+			return v2
+		}
+		v = v2
+	}
+	NoteGarbageValue()
+	valueSanitizer.Lock()
+	defer valueSanitizer.Unlock()
+	if last, ok := valueSanitizer.last[key]; ok && last == *v {
+		valueSanitizer.streak[key]++
+	} else {
+		valueSanitizer.streak[key] = 1
+	}
+	valueSanitizer.last[key] = *v
+	if valueSanitizer.streak[key] >= garbageValuePassThrough {
+		Logf("status: %s 连续 %d 轮读到相同物理不可能值 %.3f, 按持续异常直通暴露", key, valueSanitizer.streak[key], *v)
+		return v
+	}
+	return nil
+}
+
 // readAll 实时读一轮电源全部参数并组装 /api/status JSON
 func readAll(b *Bus) map[string]any {
 	if b == nil {
@@ -106,23 +310,59 @@ func readAll(b *Bus) map[string]any {
 		return emptyStatus("no-gpio")
 	}
 	sw := b.readWord(Cmd["STATUS_WORD"])
+	// 状态字可信度校验: 总线丢帧时从机会中途掉线、SDA 被上拉拉高, 读到 0xFF00/0xFF0F
+	// 这类"高字节全 1"或摘要位整组置 1 的垃圾值。真实电源不可能在输出正常时同时报出
+	// 所有故障类别, 所以判为无效并重读一次; 仍无效就丢弃, 不作为故障依据。
+	if sw != nil && statusWordGarbage(*sw) {
+		NoteGarbageWord()
+		if sw2 := b.readWord(Cmd["STATUS_WORD"]); sw2 != nil && !statusWordGarbage(*sw2) {
+			sw = sw2
+		} else {
+			sw = nil
+		}
+	}
 	var statusRaw any
-	var okFlag any
 	if sw != nil {
 		statusRaw = fmt.Sprintf("%04X", *sw)
-		okFlag = *sw == 0x0000
 	}
-	vin := linear11Ptr(b.readWord(Cmd["READ_VIN"]))
-	iin := linear11Ptr(b.readWord(Cmd["READ_IIN"]))
-	vout := readVoutReal(b) // 用 VOUT_MODE 指数解码
+	vin := sanitizeValue("vin", linear11Ptr(b.readWord(Cmd["READ_VIN"])), func() *float64 {
+		return linear11Ptr(b.readWord(Cmd["READ_VIN"]))
+	})
+	iin := sanitizeValue("iin", linear11Ptr(b.readWord(Cmd["READ_IIN"])), func() *float64 {
+		return linear11Ptr(b.readWord(Cmd["READ_IIN"]))
+	})
+	vout := sanitizeValue("vout", readVoutReal(b), func() *float64 { return readVoutReal(b) }) // 用 VOUT_MODE 指数解码
 	// 详细状态寄存器: 展示电源状态与告警/故障位 (读失败的寄存器留空)
 	statusRegs := decodeStatusRegs(readStatusRegs(b), sw, vout)
-	iout := linear11Ptr(b.readWord(Cmd["READ_IOUT"]))
-	pin := linear11Ptr(b.readWord(Cmd["READ_PIN"]))
-	pout := linear11Ptr(b.readWord(Cmd["READ_POUT"]))
-	t1 := linear11Ptr(b.readWord(Cmd["READ_T1"]))
-	t2 := linear11Ptr(b.readWord(Cmd["READ_T2"]))
-	fan := linear11Ptr(b.readWord(Cmd["READ_FAN1"]))
+	// 一致性校验: STATUS_WORD 的摘要位 (bit15~8) 是芯片根据详细寄存器自动生成的。
+	// 状态字全零却读到故障/告警位 = 详细寄存器这次也读到了丢帧垃圾, 丢弃这些位,
+	// 否则会出现"风扇 2784 RPM 却报风扇故障"这类误告警。
+	if sw != nil && *sw == 0 {
+		if f, _ := statusRegs["fault"].([]string); len(f) > 0 {
+			statusRegs["fault"] = []string{}
+		}
+		if w, _ := statusRegs["warn"].([]string); len(w) > 0 {
+			statusRegs["warn"] = []string{}
+		}
+	}
+	iout := sanitizeValue("iout", linear11Ptr(b.readWord(Cmd["READ_IOUT"])), func() *float64 {
+		return linear11Ptr(b.readWord(Cmd["READ_IOUT"]))
+	})
+	pin := sanitizeValue("pin", linear11Ptr(b.readWord(Cmd["READ_PIN"])), func() *float64 {
+		return linear11Ptr(b.readWord(Cmd["READ_PIN"]))
+	})
+	pout := sanitizeValue("pout", linear11Ptr(b.readWord(Cmd["READ_POUT"])), func() *float64 {
+		return linear11Ptr(b.readWord(Cmd["READ_POUT"]))
+	})
+	t1 := sanitizeValue("temp1", linear11Ptr(b.readWord(Cmd["READ_T1"])), func() *float64 {
+		return linear11Ptr(b.readWord(Cmd["READ_T1"]))
+	})
+	t2 := sanitizeValue("temp2", linear11Ptr(b.readWord(Cmd["READ_T2"])), func() *float64 {
+		return linear11Ptr(b.readWord(Cmd["READ_T2"]))
+	})
+	fan := sanitizeValue("fan", linear11Ptr(b.readWord(Cmd["READ_FAN1"])), func() *float64 {
+		return linear11Ptr(b.readWord(Cmd["READ_FAN1"]))
+	})
 	// 风扇当前占空比 (FAN_COMMAND_1 读回): 自动模式下由固件写入目标值, 供界面展示只读滑杆
 	var fanDuty any
 	if d := b.fanDutyPct(); d != nil {
@@ -156,6 +396,10 @@ func readAll(b *Bus) map[string]any {
 	if voutFinal == nil {
 		voutFinal = calcVout
 	}
+	// ok 语义 = "通信成功且输出正常", 不再要求 STATUS_WORD 全零:
+	// 非关键状态位或一次丢帧不应让整页显示无数据; 真实故障由 status_regs.fault 表达。
+	faults, _ := statusRegs["fault"].([]string)
+	okFlag := vout != nil && *vout > 1 && len(faults) == 0
 	return attachAlert(map[string]any{
 		"ok": okFlag, "status_raw": statusRaw, "status_regs": statusRegs,
 		"vin": fval(vin), "vout": voutFinal, "vout_calc": calcVout,
@@ -169,6 +413,7 @@ func readAll(b *Bus) map[string]any {
 		"addr":        fmt.Sprintf("0x%02X", b.addr),
 		"ts":          time.Now().Unix(),
 		"app_version": AppVersion,
+		"bitbang":     BitbangStats(),
 	})
 }
 

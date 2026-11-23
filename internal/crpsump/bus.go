@@ -50,6 +50,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -67,8 +68,124 @@ const (
 	ReadableTTL   = 2 // 秒: /api/config 的 readable 缓存, 避免轮询持续压总线
 )
 
+// busySleep 用 wall-clock spin 实现纳秒级定时, 不受内核 scheduler 抢占影响:
+// time.Sleep(100μs) 在高 CPU 负载下可能被延迟到毫秒级, 破坏 PMBus bitbang 时序;
+// busySleep 累积精确的 real 时间后才返回, SCL/SDA 电平持续时间严格等于 Delay。
+// 调用方须持有 b.mu 与 PortIOLocker; 函数本身不调 scheduler, 不 yield。
+// 短延迟 (≤ 1ms) 用 busy spin; 长延迟 (busReset 末尾 50ms 等) 保持 time.Sleep。
+func busySleep(d time.Duration) {
+	if d > time.Millisecond {
+		time.Sleep(d)
+		return
+	}
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		// spin
+	}
+}
+
 // LogPath 运行日志路径 (var 以便宿主按自身日志策略覆盖)
 var LogPath = "/tmp/psu-monitor.log"
+
+// ---------------- bitbang 时序诊断统计 ----------------
+// 用于回答"为什么压测时丢帧、空载时不丢": 直接测量单步延迟 (期望 100μs) 的实际
+// 最大值与事务耗时。若失败事务伴随毫秒级 gap, 即可坐实是被抢占导致 SMBus 超时。
+type BBStats struct {
+	TxTotal     int64 `json:"tx_total"`     // readWord/readByte 事务总数
+	TxFail      int64 `json:"tx_fail"`      // 返回 nil 的事务数
+	GarbageWord int64 `json:"garbage_word"` // 被 statusWordGarbage 判为垃圾的状态字次数
+	GarbageValue int64 `json:"garbage_value"` // 被 impossibleValue 判为物理不可能值并丢弃的遥测次数
+	MaxGapUs    int64 `json:"max_gap_us"`   // 全局单步最大实际延迟
+	MaxTxUs     int64 `json:"max_tx_us"`    // 全局单次事务最大耗时
+	FailGapUs   int64 `json:"fail_gap_us"`  // 最近一次失败事务的单步最大延迟
+	FailTxUs    int64 `json:"fail_tx_us"`   // 最近一次失败事务总耗时
+	FailCmd     int64 `json:"fail_cmd"`     // 最近一次失败的 PMBus 命令码
+	GarbageGapUs int64 `json:"garbage_gap_us"` // 最近一次垃圾状态字所在事务的单步最大延迟
+	Over1ms     int64 `json:"over_1ms"`     // 单步延迟 >1ms 次数
+	Over5ms     int64 `json:"over_5ms"`     // 单步延迟 >5ms 次数
+	Over25ms    int64 `json:"over_25ms"`    // 单步延迟 >25ms 次数 (SMBus 典型超时下限)
+}
+
+var bb struct {
+	txTotal, txFail, garbageWord       atomic.Int64
+	garbageValue                       atomic.Int64
+	maxGapNs, maxTxNs                  atomic.Int64
+	failGapNs, failTxNs, failCmd       atomic.Int64
+	over1ms, over5ms, over25ms         atomic.Int64
+	lastTxGapNs, lastGarbageGapNs      atomic.Int64
+}
+
+func maxAtomic(a *atomic.Int64, v int64) {
+	for {
+		old := a.Load()
+		if v <= old || a.CompareAndSwap(old, v) {
+			return
+		}
+	}
+}
+
+// BitbangStats 导出时序统计 (挂在 /api/crps/status 的 bitbang 字段)
+func BitbangStats() BBStats {
+	return BBStats{
+		TxTotal: bb.txTotal.Load(), TxFail: bb.txFail.Load(),
+		GarbageWord: bb.garbageWord.Load(), GarbageValue: bb.garbageValue.Load(),
+		MaxGapUs:    bb.maxGapNs.Load() / 1000, MaxTxUs: bb.maxTxNs.Load() / 1000,
+		FailGapUs: bb.failGapNs.Load() / 1000, FailTxUs: bb.failTxNs.Load() / 1000,
+		FailCmd: bb.failCmd.Load(),
+		GarbageGapUs: bb.lastGarbageGapNs.Load() / 1000,
+		Over1ms: bb.over1ms.Load(), Over5ms: bb.over5ms.Load(), Over25ms: bb.over25ms.Load(),
+	}
+}
+
+// NoteGarbageWord 记录一次垃圾状态字 (由 http 层在 statusWordGarbage 命中时调用)
+func NoteGarbageWord() {
+	bb.garbageWord.Add(1)
+	bb.lastGarbageGapNs.Store(bb.lastTxGapNs.Load())
+}
+
+// NoteGarbageValue 记录一次物理不可能遥测值被丢弃 (由 http 层在 sanitizeValue 命中时调用)
+func NoteGarbageValue() {
+	bb.garbageValue.Add(1)
+}
+
+// spin 在 busySleep 基础上测量实际耗时: 期望 Delay(100μs), 实测若被内核/Go 调度
+// 抢占会显著偏大。记录当前事务最大值与全局分布, 不改变时序行为。
+func (b *Bus) spin(d time.Duration) {
+	start := time.Now()
+	busySleep(d)
+	ns := time.Since(start).Nanoseconds()
+	if ns > b.txMaxGapNs {
+		b.txMaxGapNs = ns
+	}
+	maxAtomic(&bb.maxGapNs, ns)
+	switch {
+	case ns > 25_000_000:
+		bb.over25ms.Add(1)
+	case ns > 5_000_000:
+		bb.over5ms.Add(1)
+	case ns > 1_000_000:
+		bb.over1ms.Add(1)
+	}
+}
+
+// beginTx / endTx 统计单次 PMBus 事务的耗时与结果
+func (b *Bus) beginTx() time.Time {
+	b.txMaxGapNs = 0
+	return time.Now()
+}
+
+func (b *Bus) endTx(cmd byte, start time.Time, ok bool) {
+	durNs := time.Since(start).Nanoseconds()
+	bb.txTotal.Add(1)
+	bb.lastTxGapNs.Store(b.txMaxGapNs)
+	maxAtomic(&bb.maxTxNs, durNs)
+	if !ok {
+		bb.txFail.Add(1)
+		bb.failGapNs.Store(b.txMaxGapNs)
+		bb.failTxNs.Store(durNs)
+		bb.failCmd.Store(int64(cmd))
+	}
+}
 
 // ---- GPIO 引脚表 (Pin19~22, 全部实测可双向) ----
 // 每针: Port=数据口, Bit=数据位, DirReg=方向寄存器(LDN7配置区), DirBit=方向位; 方向位 1=输出, 0=输入
@@ -143,6 +260,7 @@ type Bus struct {
 	fanMode    string
 	lastOK     bool // readable() TTL 缓存
 	lastTs     int64
+	txMaxGapNs int64 // 当前事务内单步延迟的最大值 (mu 保护), 用于定位高负载丢帧根因
 }
 
 // NewBus 创建 GPIO bitbang PMBus 总线: 校验引脚名, configured 时初始化方向寄存器。
@@ -685,20 +803,20 @@ func (b *Bus) i2cStart() {
 	b.setIOErr(b.ensureSclOut())
 	b.sdaWrite(1)
 	b.scl(1)
-	time.Sleep(Delay)
+	b.spin(Delay)
 	b.sdaWrite(0)
-	time.Sleep(Delay)
+	b.spin(Delay)
 	b.scl(0)
-	time.Sleep(Delay)
+	b.spin(Delay)
 }
 
 // i2cStop 产生 I2C STOP 时序
 func (b *Bus) i2cStop() {
 	b.sdaWrite(0)
 	b.scl(1)
-	time.Sleep(Delay)
+	b.spin(Delay)
 	b.sdaRelease()
-	time.Sleep(Delay)
+	b.spin(Delay)
 }
 
 // busReset SMBus 总线复位: 在当前 SCL 上发 >=9 个时钟脉冲, SDA 释放为高, 结束发 STOP。
@@ -711,15 +829,15 @@ func (b *Bus) busReset() error {
 	b.setIOErr(b.ensureSdaIn())
 	for i := 0; i < 9; i++ {
 		b.scl(0)
-		time.Sleep(Delay)
+		b.spin(Delay)
 		b.scl(1)
-		time.Sleep(Delay)
+		b.spin(Delay)
 	}
 	b.sdaWrite(0)
 	b.scl(1)
-	time.Sleep(Delay)
+	b.spin(Delay)
 	b.sdaRelease()
-	time.Sleep(Delay)
+	b.spin(Delay)
 	time.Sleep(50 * time.Millisecond)
 	return b.takeIOErr()
 }
@@ -728,19 +846,19 @@ func (b *Bus) busReset() error {
 func (b *Bus) i2cWriteByte(v byte) bool {
 	for i := 7; i >= 0; i-- {
 		b.sdaWrite(int((v >> uint(i)) & 1))
-		time.Sleep(Delay)
+		b.spin(Delay)
 		b.scl(1)
-		time.Sleep(Delay)
+		b.spin(Delay)
 		b.scl(0)
-		time.Sleep(Delay)
+		b.spin(Delay)
 	}
 	b.sdaRelease()
-	time.Sleep(Delay)
+	b.spin(Delay)
 	b.scl(1)
-	time.Sleep(Delay)
+	b.spin(Delay)
 	ack := 1 - b.sdaRead()
 	b.scl(0)
-	time.Sleep(Delay)
+	b.spin(Delay)
 	return ack == 1
 }
 
@@ -749,21 +867,21 @@ func (b *Bus) i2cReadByte(ack bool) int {
 	val := 0
 	for i := 7; i >= 0; i-- {
 		b.scl(1)
-		time.Sleep(Delay)
+		b.spin(Delay)
 		val = (val << 1) | b.sdaRead()
 		b.scl(0)
-		time.Sleep(Delay)
+		b.spin(Delay)
 	}
 	if ack {
 		b.sdaWrite(0)
 	} else {
 		b.sdaRelease()
 	}
-	time.Sleep(Delay)
+	b.spin(Delay)
 	b.scl(1)
-	time.Sleep(Delay)
+	b.spin(Delay)
 	b.scl(0)
-	time.Sleep(Delay)
+	b.spin(Delay)
 	b.sdaRelease()
 	return val
 }
@@ -771,9 +889,11 @@ func (b *Bus) i2cReadByte(ack bool) int {
 // ---- 事务 (自带加锁) ----
 
 // readWord 读一个 word (从设备先发低字节), 返回 nil 表示失败 (含端口写失败)
-func (b *Bus) readWord(cmd byte) *uint16 {
+func (b *Bus) readWord(cmd byte) (ret *uint16) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	start := b.beginTx()
+	defer func() { b.endTx(cmd, start, ret != nil) }()
 	b.ioErr = nil
 	b.i2cStart()
 	if !b.i2cWriteByte(b.addr << 1) {
@@ -803,9 +923,11 @@ func (b *Bus) readWord(cmd byte) *uint16 {
 }
 
 // readByte 读一个字节寄存器 (STATUS_VOUT 等为 1 字节), 返回 nil 表示失败
-func (b *Bus) readByte(cmd byte) *uint8 {
+func (b *Bus) readByte(cmd byte) (ret *uint8) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	start := b.beginTx()
+	defer func() { b.endTx(cmd, start, ret != nil) }()
 	b.ioErr = nil
 	b.i2cStart()
 	if !b.i2cWriteByte(b.addr << 1) {

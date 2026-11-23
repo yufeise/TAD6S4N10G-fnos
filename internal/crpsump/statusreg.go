@@ -91,6 +91,11 @@ func decodeStatusRegs(regs map[string]*uint8, sw *uint16, vout *float64) map[str
 		out["psok"] = *sw&0x0800 == 0
 		// VOUT bit15 置位表示输出有故障; 另需读到实际电压 > 0
 		out["vout_ready"] = *sw&0x8000 == 0 && vout != nil && *vout > 0
+	} else {
+		// 状态字读失败 (或丢帧被丢弃): 用实测输出电压推断, 保证字段始终存在且不误报故障
+		ready := vout != nil && *vout > 1
+		out["psok"] = ready
+		out["vout_ready"] = ready
 	}
 	return out
 }

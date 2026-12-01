@@ -1,6 +1,8 @@
 /.cache/
 /dist/
 /*.fpk
+/*.spk
+/*.spk.sha256
 /app/bin/tad-module
 /ICON.PNG
 /ICON_256.PNG
@@ -9,3 +11,22 @@
 /tools/fnpack.exe
 /图片_2026-08-09_132239_579.png
 /.tools/
+
+/dist-artifact*/
+
+# 版本留档二进制 (16MB+, 本地与 NAS 已另行备份)
+release/
+
+# 报告打包副本 (与 psu-monitor-energy-deploy-report/ 内容重复)
+.trae-html-share-packages/
+
+# Go 本地产物
+*.exe
+*.test
+*.out
+
+# 对话历史数据库: 只留本地备份, 不推 GitHub (25MB 二进制)
+backup/trae-chatdb/
+
+# SSH 私钥: 只留本地备份, 不推 GitHub
+backup/ssh-key/

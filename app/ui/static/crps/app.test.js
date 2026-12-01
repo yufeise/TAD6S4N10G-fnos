@@ -195,7 +195,7 @@ test('断线后 GPIO 提示跟随轮询状态: 可读→红字→恢复绿字', 
   assert.match(app.element('gpio-msg').textContent, /当前接线可读/, '恢复后应回到绿字');
 });
 
-test('电源故障 (ok=false+status_raw) 不得误报为断线, 应区分通信可读但状态字异常', async () => {
+test('电源故障 (ok=false+status_raw) 不得误报为断线, 应提示电源故障并附状态值', async () => {
   const { fetch } = recordingFetch((href) => {
     if (href.includes('api/crps/config')) {
       return { pins: ['Pin19', 'Pin20', 'Pin21', 'Pin22'], scl_pin: 'Pin19', sda_pin: 'Pin21', configured: true, readable: true };
@@ -214,7 +214,7 @@ test('电源故障 (ok=false+status_raw) 不得误报为断线, 应区分通信�
   await tick();
   const msg = app.element('gpio-msg').textContent;
   assert.doesNotMatch(msg, /未检测到电源/, 'ok=false+status_raw 不得误报为断线');
-  assert.match(msg, /状态字异常.*0008/, '应提示状态字异常并附原始值');
+  assert.match(msg, /电源报告了故障.*0008/, '应提示电源故障并附原始状态值');
 });
 
 test('写盘失败告警优先: 轮询状态刷新不得覆盖告警文字', async () => {

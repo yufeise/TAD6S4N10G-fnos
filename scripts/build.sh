@@ -21,7 +21,7 @@ CACHE_VERSION="${VERSION}"
 if [[ "${VERSION}" =~ ^0\.0\.[0-9]+$ ]]; then
   CACHE_VERSION="${VERSION}-$(date -u +%Y%m%d%H%M%S)"
 fi
-sed -i "s/styles\.css?v=[^\"]*/styles.css?v=${CACHE_VERSION}/g; s/app\.js?v=[^\"]*/app.js?v=${CACHE_VERSION}/g" "${INDEX_HTML}"
+sed -i "s/styles\.css?v=[^\"]*/styles.css?v=${CACHE_VERSION}/g; s/app\.js?v=[^\"]*/app.js?v=${CACHE_VERSION}/g; s/theme-boot\.js?v=[^\"]*/theme-boot.js?v=${CACHE_VERSION}/g; s/style-heal\.js?v=[^\"]*/style-heal.js?v=${CACHE_VERSION}/g" "${INDEX_HTML}"
 
 mkdir -p "${PROJECT_ROOT}/app/bin" "${PROJECT_ROOT}/app/ui/images" "${PROJECT_ROOT}/.cache/go-build" "${PROJECT_ROOT}/.cache/go-tmp"
 
@@ -29,6 +29,11 @@ cd "${PROJECT_ROOT}"
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 \
 GOCACHE="${PROJECT_ROOT}/.cache/go-build" GOTMPDIR="${PROJECT_ROOT}/.cache/go-tmp" \
 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o app/bin/tad-module ./backend/powerguard
+
+# CRPS PMBus 监控板块（crps-module）：与主应用 tad-module 相互独立
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 \
+GOCACHE="${PROJECT_ROOT}/.cache/go-build" GOTMPDIR="${PROJECT_ROOT}/.cache/go-tmp" \
+go build -trimpath -ldflags "-s -w" -o app/bin/crps-module ./backend/crpsump
 
 GOCACHE="${PROJECT_ROOT}/.cache/go-build" GOTMPDIR="${PROJECT_ROOT}/.cache/go-tmp" \
 go run ./tools/icon-gen -out app/ui/images

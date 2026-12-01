@@ -1,5 +1,5 @@
 appname=tad-module
-version=0.10.21
+version=1.0.3
 display_name=TAD6S4N模块
 desc=面向 TAD6S4N10G 的温度、功耗、三曲线风扇、硬盘面板、GPIO 按键与脱敏调试报告模块。
 source=thirdparty
@@ -14,4 +14,4 @@ desktop_applaunchname=tad-module.Application
 checkport=false
 disable_authorization_path=false
 micro_app=true
-changelog=v0.10.21：#34 新增 CRPS 电源监控、PMBus 读数、风扇控制与耗电统计；GPIO 探测仅手动触发，补充管理员鉴权、端口访问串行化与故障处理。
+changelog=v1.0.3：DSM 7 移植完善（无 RAPL 平台降级、DSM 会话鉴权与 CSP 安全启动脚本）；CRPS 电源监控稳定化（垃圾值识别 + 数值校验 + 压测调度缓解）。

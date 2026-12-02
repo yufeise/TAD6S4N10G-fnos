@@ -43,6 +43,8 @@ func main() {
 		err = releaseFans(os.Args[2:])
 	case "bind-all-fans":
 		err = bindAllFans(os.Args[2:])
+	case "publish":
+		err = publish(os.Args[2:])
 	case "version":
 		fmt.Println(version)
 	default:
@@ -136,8 +138,27 @@ func bindAllFans(args []string) error {
 	return manager.BindAllFansDefault()
 }
 
-func probe(args []string) error {
-	set := flag.NewFlagSet("probe", flag.ContinueOnError)
+// publish 把 stage 文件以原子 no-replace 方式发布到精确目标路径:
+// 内部直接调用 link(2)(os.Link),对任何已存在目标——普通文件、目录、
+// 指向目录的符号链接、指向文件的符号链接——都返回 EEXIST 而失败,
+// 不产生嵌套条目、不覆盖目标、不改权限、不删任何东西。成功后 stage 与
+// 目标共享同一 inode,stage 的清理(是否 unlink)由调用方决定。
+// DSM busybox ln 对目录目标会"移入"(绕过 link(2) 语义),shell 工具集
+// 内不存在等价原语,故此子命令是配置/暂存发布的唯一发布通道。
+// 用法: tad-module publish <stage> <dest>
+func publish(args []string) error {
+	set := flag.NewFlagSet("publish", flag.ContinueOnError)
+	if err := set.Parse(args); err != nil {
+		return err
+	}
+	rest := set.Args()
+	if len(rest) != 2 || rest[0] == "" || rest[1] == "" {
+		return errors.New("usage: tad-module publish <stage> <dest>")
+	}
+	return os.Link(rest[0], rest[1])
+}
+
+func probe(args []string) error {	set := flag.NewFlagSet("probe", flag.ContinueOnError)
 	root := set.String("sys-root", "/", "alternate system root")
 	asJSON := set.Bool("json", false, "JSON output")
 	if err := set.Parse(args); err != nil {
@@ -252,9 +273,11 @@ func serve(args []string) error {
 	// CRPS PMBus 监控板块 (crpsump)：可选功能，硬件缺失/未配置时仅 CRPS 页面降级，
 	// 主功能照常——与 history 同样的失败哲学。配置走独立 crps.json（与主配置同目录），
 	// 耗电统计 energy.json 同目录落盘，退出时保存。
-	crpsHandler, crpsEnergySave := initCrps(logger, filepath.Join(filepath.Dir(*config), "crps.json"))
+	crpsHandler, crpsEnergySave := initCrps(logger, filepath.Join(filepath.Dir(*config), "crps.json"), ctx, cancel)
 	if crpsEnergySave != nil {
-		defer crpsEnergySave() // CRPS 耗电统计退出落盘 (ctx.Done 与 server 错误两条路径均覆盖)
+		// CRPS 退出落盘: 回调自包含 (cancel -> join 采样 -> Save), 与 defer 顺序
+		// 无关, server 启动失败 (信号未到) 与正常退出两条路径均正确。
+		defer crpsEnergySave()
 	}
 	go func() {
 		// BasePath: 不传 --base-path 时保持 fnOS 宿主的固定前缀;DSM 嵌入模式
@@ -490,7 +513,14 @@ func gpioLoop(ctx context.Context, manager *powerguard.Manager, logger *log.Logg
 	}()
 	var config powerguard.GPIOConfig
 	var nextConfigLoad time.Time
-	var lastLoggedError string
+	// logGPIOError 按「同错误文本 1 分钟内只记一次」去重: 字符串比较只能压住同一
+	// 错误, 两种错误交替出现 (如 open/poll 轮流失败) 时原逻辑会每次都刷屏。
+	gpioThrottle := newErrorLogThrottle(time.Now)
+	logGPIOError := func(stage string, err error) {
+		if gpioThrottle.allow(err) {
+			logger.Printf("gpio %s failed: %v", stage, err)
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -499,10 +529,7 @@ func gpioLoop(ctx context.Context, manager *powerguard.Manager, logger *log.Logg
 			if !now.Before(nextConfigLoad) {
 				cfg, err := manager.LoadOrCreateConfig()
 				if err != nil {
-					if err.Error() != lastLoggedError {
-						logger.Printf("gpio config failed: %v", err)
-						lastLoggedError = err.Error()
-					}
+					logGPIOError("config", err)
 					nextConfigLoad = now.Add(time.Second)
 					continue
 				}
@@ -515,7 +542,7 @@ func gpioLoop(ctx context.Context, manager *powerguard.Manager, logger *log.Logg
 					port = nil
 				}
 				manager.ResetGPIO(false, false, nil)
-				lastLoggedError = ""
+				gpioThrottle.reset()
 				continue
 			}
 			if port == nil {
@@ -523,24 +550,17 @@ func gpioLoop(ctx context.Context, manager *powerguard.Manager, logger *log.Logg
 				port, err = os.Open(manager.GPIOPortPath())
 				if err != nil {
 					manager.ResetGPIO(true, false, err)
-					if err.Error() != lastLoggedError {
-						logger.Printf("gpio open failed: %v", err)
-						lastLoggedError = err.Error()
-					}
+					logGPIOError("open", err)
 					continue
 				}
 			}
 			events, err := manager.PollGPIO(config, port, now)
 			if err != nil {
-				if err.Error() != lastLoggedError {
-					logger.Printf("gpio poll failed: %v", err)
-					lastLoggedError = err.Error()
-				}
+				logGPIOError("poll", err)
 				_ = port.Close()
 				port = nil
 				continue
 			}
-			lastLoggedError = ""
 			for _, event := range events {
 				if event.IsFeedback() {
 					logger.Printf("gpio hold confirmed button=%s stage=%s", event.ButtonID, event.Stage)
@@ -565,7 +585,7 @@ func gpioLoop(ctx context.Context, manager *powerguard.Manager, logger *log.Logg
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: tad-module <serve|probe|init|apply|restore|version> [options]")
+	fmt.Fprintln(os.Stderr, "usage: tad-module <serve|probe|init|apply|restore|release-fans|bind-all-fans|publish|version> [options]")
 }
 
 // initCrps 初始化 CRPS PMBus 监控板块 (可选功能)。配置读独立文件 cfgPath
@@ -573,7 +593,7 @@ func usage() {
 // 耗电统计落盘 <cfgPath 同目录>/energy.json。NewBus 对非法引脚名内部回退默认值、
 // 硬件不可达在请求时降级为 no-gpio，因此本函数不返回错误，CRPS 始终挂载。
 // 日志沿用 crpsump 自有的 /tmp/psu-monitor.log (自带按大小轮转)，不并入主日志。
-func initCrps(logger *log.Logger, cfgPath string) (http.Handler, func()) {
+func initCrps(logger *log.Logger, cfgPath string, ctx context.Context, cancel context.CancelFunc) (http.Handler, func()) {
 	sclPin, sdaPin := crpsump.DefaultSCL, crpsump.DefaultSDA
 	alertPin := ""
 	configured := false
@@ -610,13 +630,27 @@ func initCrps(logger *log.Logger, cfgPath string) (http.Handler, func()) {
 			logger.Printf("crps alert pin %s 不可用: %s", alertPin, msg)
 		}
 	}
-	energy := crpsump.StartEnergy(bus, filepath.Join(filepath.Dir(cfgPath), "energy.json"))
+	energy, energyStop := crpsump.StartEnergy(bus, filepath.Join(filepath.Dir(cfgPath), "energy.json"), ctx)
 	crpsump.StartAlerts(bus, filepath.Join(filepath.Dir(cfgPath), "alerts.json")) // SMBALERT# 监测 + 告警历史
-	crpsump.StartStatusRefresher(bus)                                             // 状态快照后台刷新: CRPS 页面首开即有数据
+	crpsump.StartStatusRefresher(bus, ctx)                                        // 状态快照后台刷新: CRPS 页面首开即有数据
 	crpsump.LogStartup(bus, sclPin, sdaPin)
 	logger.Printf("crps module enabled config=%s energy=%s", cfgPath, filepath.Join(filepath.Dir(cfgPath), "energy.json"))
-	srv := &crpsump.AppServer{Bus: bus, ConfigPath: cfgPath}
-	return srv.APIHandler(), energy.Save
+	srv := &crpsump.AppServer{Bus: bus, ConfigPath: cfgPath, LifecycleCtx: ctx}
+	// 收敛的退出流程, 自包含不依赖 defer 顺序: 取消 ctx -> 等采样 goroutine 退出 ->
+	// 最终 Save。服务器启动失败 (未收到信号、cancel 未被 defer 执行) 时同样正确:
+	// 回调自己先取消再等待, 不会卡死, 最终快照必定落盘。
+	return srv.APIHandler(), newCRPSExitCallback(cancel, energyStop, energy.Save)
+}
+
+// newCRPSExitCallback 构造 CRPS 自包含退出回调 (生产入口, 单测直接调用以锁定
+// 「取消 -> 等采样结束 -> 保存」的顺序)。save 不得早于 stopSampler 返回,
+// 否则最终快照之后还可能发生采样写入。
+func newCRPSExitCallback(cancel func(), stopSampler func(), save func()) func() {
+	return func() {
+		cancel()
+		stopSampler()
+		save()
+	}
 }
 
 // bootChimeWindow 开机提示音的判定窗口：只有系统刚启动（uptime 小于该值）才响。
